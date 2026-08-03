@@ -72,6 +72,15 @@ export interface Tab {
    */
   suspended: boolean
   /**
+   * Provisional: a brand-new chat that hasn't been sent a message yet. It lives
+   * only in the renderer — no backend subprocess is spawned and it is never
+   * persisted. It renders the normal empty composer; the first send materializes
+   * it (revives a fresh session and clears this flag), and an abandoned empty
+   * provisional tab is discarded when it loses focus. This is what makes opening
+   * a new tab NOT commit a real tab (or spawn an agent) until a message is sent.
+   */
+  pending?: boolean
+  /**
    * Last-known SDK session id for this tab. Seeded from the resume id at open
    * time so the tab stays persisted even before the live session re-reports its
    * id via system_init (or if a resume fails transiently). The live session's
@@ -165,6 +174,17 @@ export type WorkspaceAction =
       side?: Side
       /** Open without a live backend (restored/reaped) — resumes on first use. */
       suspended?: boolean
+      /**
+       * Open as a provisional (never-messaged) tab: renderer-only, no backend,
+       * not persisted, discarded if abandoned before a message is sent.
+       */
+      pending?: boolean
+      /**
+       * Replace the currently-active tab in place instead of appending a new
+       * one: the new session takes over the active pane's slot and the old tab
+       * (e.g. the empty home screen) is dropped. Ignored when `split` is set.
+       */
+      replace?: boolean
     }
   | { t: 'setActive'; localId: string }
   /** Backend subprocess was reaped — keep the tab + transcript, mark dormant. */
@@ -230,6 +250,32 @@ function nextActive(tabs: Tab[], leaving: string, hidden: string[]): string | nu
     (t) => !t.archived && !hidden.includes(t.cwd) && t.localId !== leaving
   )
   return visible.length ? visible[visible.length - 1].localId : null
+}
+
+/**
+ * The tabs shown in the sidebar's main list, in the exact top-to-bottom order
+ * they render: grouped by workspace (most-recently-used workspace first — by
+ * highest seq), and within each workspace ordered by creation seq. Archived tabs
+ * and tabs in a hidden workspace are excluded. This is the order ⌘J/⌘K cycle
+ * through, so keyboard tab-switching matches what the user sees. Mirrors
+ * Sidebar's `groupByWorkspace` ordering — keep the two in sync.
+ */
+export function visibleTabOrder(tabs: Tab[], hidden: string[]): Tab[] {
+  const groups = new Map<string, Tab[]>()
+  for (const t of tabs) {
+    if (t.archived || hidden.includes(t.cwd)) continue
+    const key = `${t.provider}:${t.cwd}`
+    const arr = groups.get(key)
+    if (arr) arr.push(t)
+    else groups.set(key, [t])
+  }
+  return [...groups.values()]
+    .map((ts) => ({
+      tabs: ts.slice().sort((a, b) => a.seq - b.seq),
+      recent: Math.max(...ts.map((t) => t.seq))
+    }))
+    .sort((a, b) => b.recent - a.recent)
+    .flatMap((g) => g.tabs)
 }
 
 // ── Pane-tree helpers ──────────────────────────────────────────────────────
@@ -373,13 +419,55 @@ function showInActivePane(
   return target ? replaceLeaf(panes, target, localId) : leaf(localId)
 }
 
+/**
+ * Drop a provisional (never-messaged) tab when focus moves off it without it
+ * being used — so opening a new tab doesn't leave an empty tab behind unless a
+ * message was actually sent. `leavingId` is removed only when it is a pending
+ * tab with no transcript and no unsent draft; a provisional you typed into (has
+ * a draft) or that already produced output is kept. No backend/smoother teardown
+ * is needed — a pending tab never spawned one. Its pane leaf is pulled too, so
+ * an abandoned split collapses back. Returns state unchanged when nothing
+ * qualifies (the common case), so it's cheap to call on every focus change.
+ */
+function discardProvisional(
+  state: WorkspaceState,
+  leavingId: string | null,
+  keepId: string
+): WorkspaceState {
+  if (!leavingId || leavingId === keepId) return state
+  const tab = state.tabs.find((t) => t.localId === leavingId)
+  if (!tab || !tab.pending) return state
+  const sess = state.sessions[leavingId]
+  const hasItems = (sess?.items.length ?? 0) > 0
+  const hasDraft = Boolean(
+    tab.draft && (tab.draft.text.trim() !== '' || tab.draft.images.length > 0)
+  )
+  if (hasItems || hasDraft) return state
+  const { [leavingId]: _dropped, ...sessions } = state.sessions
+  return {
+    ...state,
+    tabs: state.tabs.filter((t) => t.localId !== leavingId),
+    sessions,
+    panes: removeLeaf(state.panes, leavingId)
+  }
+}
+
 export function workspaceReducer(
   state: WorkspaceState,
   action: WorkspaceAction
 ): WorkspaceState {
   switch (action.t) {
     case 'openTab': {
-      const seq = state.seq + 1
+      // Opening a NEW full tab (not a split beside the current pane, not an
+      // in-place replace) abandons any provisional tab that was focused but
+      // never used — it shouldn't linger once you move on to another new chat.
+      // Skipped for splits (the leaving pane is the split anchor) and replaces
+      // (they drop the active tab explicitly below).
+      const base =
+        action.split || action.replace
+          ? state
+          : discardProvisional(state, state.activeId, action.localId)
+      const seq = base.seq + 1
       const tab: Tab = {
         localId: action.localId,
         title: action.title,
@@ -390,49 +478,70 @@ export function workspaceReducer(
         queued: [],
         titled: action.titled ?? false,
         suspended: action.suspended ?? false,
+        pending: action.pending ?? false,
         sdkSessionId: action.sdkSessionId,
         seq
       }
+      // The tab being replaced in place (e.g. the empty home screen), when
+      // `replace` is set and we aren't opening a split. Its pane slot is reused
+      // and the tab + its session are dropped below.
+      const replacedId =
+        action.replace && !action.split ? base.activeId : null
       // A freshly opened session takes over the main area as a single pane —
       // unless `split` is set, in which case it opens beside the focused pane
-      // (on `side`, default 'right'), growing the split.
+      // (on `side`, default 'right'), growing the split. When replacing, it
+      // slots into the active pane, preserving any surrounding split layout.
       let panes: PaneNode | null
-      if (action.split && state.panes) {
-        const anchor = fixActive(state.panes, state.activeId)
+      if (action.split && base.panes) {
+        const anchor = fixActive(base.panes, base.activeId)
         panes = anchor
-          ? insertBeside(state.panes, anchor, action.localId, action.side ?? 'right')
+          ? insertBeside(base.panes, anchor, action.localId, action.side ?? 'right')
           : leaf(action.localId)
+      } else if (replacedId) {
+        panes = showInActivePane(base.panes, replacedId, action.localId)
       } else {
         panes = leaf(action.localId)
       }
+      const sessions = {
+        ...base.sessions,
+        [action.localId]: {
+          ...initialSessionState,
+          items: action.preloaded ?? [],
+          status: action.status ?? 'starting'
+        }
+      }
+      if (replacedId) delete sessions[replacedId]
       return {
-        ...state,
+        ...base,
         seq,
         activeId: action.localId,
         panes,
-        tabs: [...state.tabs, tab],
-        sessions: {
-          ...state.sessions,
-          [action.localId]: {
-            ...initialSessionState,
-            items: action.preloaded ?? [],
-            status: action.status ?? 'starting'
-          }
-        }
+        tabs: [
+          ...(replacedId
+            ? base.tabs.filter((t) => t.localId !== replacedId)
+            : base.tabs),
+          tab
+        ],
+        sessions
       }
     }
 
-    case 'setActive':
+    case 'setActive': {
+      // Moving focus away from an unused provisional tab discards it (see
+      // discardProvisional) — a new tab that was never messaged shouldn't stay
+      // behind once you switch to another.
+      const base = discardProvisional(state, state.activeId, action.localId)
       return {
-        ...state,
+        ...base,
         // Selecting a tab from the sidebar focuses it: if it's already a pane,
         // just focus it; otherwise it replaces the focused pane (the split keeps
         // its shape). Use splitPane to add a pane instead of replacing one.
-        panes: showInActivePane(state.panes, state.activeId, action.localId),
+        panes: showInActivePane(base.panes, state.activeId, action.localId),
         activeId: action.localId,
         // Focusing a tab clears its unread flag (green → none).
-        tabs: patchTab(state, action.localId, (t) => ({ ...t, unread: false }))
+        tabs: patchTab(base, action.localId, (t) => ({ ...t, unread: false }))
       }
+    }
 
     case 'suspend': {
       const sess = state.sessions[action.localId]
@@ -449,7 +558,13 @@ export function workspaceReducer(
       const sess = state.sessions[action.localId]
       return {
         ...state,
-        tabs: patchTab(state, action.localId, (t) => ({ ...t, suspended: false })),
+        // Reviving spins up a live backend — so the tab is no longer suspended,
+        // and a provisional tab has now "materialized" into a real one.
+        tabs: patchTab(state, action.localId, (t) => ({
+          ...t,
+          suspended: false,
+          pending: false
+        })),
         // Resumed sessions are idle and ready for input; live events take over.
         sessions: sess
           ? { ...state.sessions, [action.localId]: { ...sess, status: 'idle' } }

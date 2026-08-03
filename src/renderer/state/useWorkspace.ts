@@ -335,8 +335,46 @@ export function useWorkspace() {
       /** Send this as the session's first message right after it opens. */
       initialPrompt?: string,
       /** Which side of the focused pane to split on (default 'right'). */
-      side?: Side
+      side?: Side,
+      /**
+       * Replace the currently-active tab in place (reusing its pane slot and
+       * dropping it) instead of appending a new tab — e.g. resuming from the
+       * empty home screen. Ignored when `split` is set.
+       */
+      replace?: boolean
     ) => {
+      // A brand-new, empty chat (nothing to resume, no history preloaded, no
+      // seed prompt to auto-send) opens as a PROVISIONAL tab: renderer-only, no
+      // backend subprocess, never persisted. It renders the normal empty
+      // composer; the first message materializes it into a real session via the
+      // suspended → revive path in `send`. This is what stops opening a new tab
+      // from committing a tab — or spawning an agent — until a message is
+      // actually sent. Resumes, worktree seeds, and history-preloaded opens are
+      // real (live) tabs from the start.
+      const isProvisional =
+        !args.resumeSessionId && !initialPrompt && !(preloaded && preloaded.length)
+      if (isProvisional) {
+        const localId = newLocalId()
+        dispatch({
+          t: 'openTab',
+          localId,
+          title: title ?? basename(args.cwd),
+          cwd: args.cwd,
+          provider: args.provider ?? 'claude',
+          // Idle + ready to type; no subprocess exists yet (sends revive one).
+          status: 'idle',
+          titled,
+          split,
+          side,
+          replace,
+          suspended: true,
+          pending: true
+        })
+        return localId
+      }
+      // The tab we're about to replace (if any) — capture before dispatch so we
+      // can reap its backend session and smoother once it's gone from state.
+      const replacedId = replace && !split ? stateRef.current.activeId : null
       // Default to yolo unless the caller explicitly opts out.
       const { localId } = await window.api.startSession({ yolo: true, ...args })
       const sm = ensureSmoother(localId)
@@ -361,8 +399,16 @@ export function useWorkspace() {
         // the live session re-reports its id (or even if the resume fails).
         sdkSessionId: args.resumeSessionId,
         split,
-        side
+        side,
+        replace
       })
+      // The replaced tab is gone from state now — reap its subprocess and
+      // smoother so it doesn't linger in the background.
+      if (replacedId && replacedId !== localId) {
+        smoothers.current.get(replacedId)?.reset()
+        smoothers.current.delete(replacedId)
+        void window.api.closeSession(replacedId)
+      }
       // Flush anything that arrived for this session before its smoother existed.
       const mine = earlyBuffer.current.filter((e) => e.localId === localId)
       earlyBuffer.current = earlyBuffer.current.filter((e) => e.localId !== localId)
@@ -387,6 +433,9 @@ export function useWorkspace() {
     const s = stateRef.current
     const tabs = s.tabs
       .map((t): PersistedTab | null => {
+        // A provisional (never-messaged) tab has no backend and no session id —
+        // never persist it, so a restart doesn't restore an empty new tab.
+        if (t.pending) return null
         // Prefer the live session's id; fall back to the tab's seeded resume id
         // so a tab still persists while its session is (re)acquiring its id.
         const sid = s.sessions[t.localId]?.sdkSessionId ?? t.sdkSessionId
@@ -825,12 +874,14 @@ export function useWorkspace() {
     [begin]
   )
 
-  // Focusing a suspended tab brings its backend back (resume on use).
+  // Focusing a suspended tab brings its backend back (resume on use) — but NOT a
+  // provisional one, which has no session to resume and shouldn't spawn an agent
+  // just by being looked at. It materializes only when a message is sent.
   const setActive = useCallback(
     (localId: string) => {
       const tab = stateRef.current.tabs.find((t) => t.localId === localId)
       dispatch({ t: 'setActive', localId })
-      if (tab?.suspended) void revive(localId)
+      if (tab?.suspended && !tab.pending) void revive(localId)
     },
     [revive]
   )
@@ -838,7 +889,7 @@ export function useWorkspace() {
     (localId: string, anchorId: string, side: Side) => {
       const tab = stateRef.current.tabs.find((t) => t.localId === localId)
       dispatch({ t: 'splitPane', localId, anchorId, side })
-      if (tab?.suspended) void revive(localId)
+      if (tab?.suspended && !tab.pending) void revive(localId)
     },
     [revive]
   )

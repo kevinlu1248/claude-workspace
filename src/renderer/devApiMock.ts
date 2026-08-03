@@ -21,7 +21,17 @@ import type { TranscriptItem } from '../shared/schema'
 function install(): void {
   const listeners = new Set<(e: SessionEventEnvelope) => void>()
   const summaryListeners = new Set<(u: SessionCardUpdate) => void>()
-  const localId = 'mock-session'
+  // The session the mock is currently emitting for. Mutable because a brand-new
+  // chat now opens as a provisional tab (renderer-generated localId) and only
+  // "materializes" — via reviveSession — on the first send; we adopt that id so
+  // the scripted events reach the right tab. Seeded for any direct startSession.
+  let localId = 'mock-session'
+  // The rich scripted session plays once, when the first session materializes
+  // (startSession, or the first reviveSession from a provisional tab's first
+  // send). `scriptStreaming` suppresses the canned send reply while it runs so a
+  // materializing send doesn't stack a second turn on top of the demo.
+  let scriptStarted = false
+  let scriptStreaming = false
   // The question set shared by the AskUserQuestion tool_use block, the
   // interactive picker, and the formatted answer fed back as the tool result.
   const askQuestions = [
@@ -60,6 +70,7 @@ function install(): void {
   }
 
   const runScript = async (): Promise<void> => {
+    scriptStreaming = true
     emit({
       kind: 'cc',
       event: {
@@ -274,6 +285,9 @@ function install(): void {
 
     // Demonstrate the interactive AskUserQuestion picker alongside the prompt.
     emit({ kind: 'question', request: { requestId: 'q-1', questions: askQuestions } })
+    // The scripted turn is done streaming (now parked on the prompts) — later
+    // sends resume getting the short canned reply.
+    scriptStreaming = false
   }
 
   const api: WorkspaceApi = {
@@ -284,6 +298,7 @@ function install(): void {
     }),
     pickRepo: async () => '/Users/you/demo-repo',
     startSession: async (_args: StartSessionArgs) => {
+      scriptStarted = true
       void runScript()
       return { localId }
     },
@@ -291,10 +306,22 @@ function install(): void {
       path: `${args.cwd}/.worktrees/mock-branch`,
       branch: 'mock-branch'
     }),
-    reviveSession: async () => {
-      emit({ kind: 'status', status: 'idle' })
+    reviveSession: async (args) => {
+      // Adopt the reviving tab's id so subsequent events land on it. The first
+      // materialization (e.g. a provisional new tab's first send) plays the full
+      // scripted session; later revives just come back idle.
+      localId = args.localId
+      if (!scriptStarted) {
+        scriptStarted = true
+        void runScript()
+      } else {
+        emit({ kind: 'status', status: 'idle' })
+      }
     },
     send: async (_args: SendArgs) => {
+      // Don't stack a canned reply on top of the scripted demo turn that a
+      // materializing send just kicked off — it's already streaming a response.
+      if (scriptStreaming) return
       const m = `msg-${Date.now()}`
       emit({ kind: 'status', status: 'running' })
       emit({ kind: 'cc', event: { type: 'assistant_start', messageId: m, ts: Date.now() } })
@@ -356,6 +383,24 @@ function install(): void {
     listSessions: async () => [
       { sessionId: 's-1', summary: 'Refactor the auth module', lastModified: Date.now() - 3600_000, firstPrompt: 'Refactor auth' },
       { sessionId: 's-2', summary: 'Fix failing CI tests', lastModified: Date.now() - 86400_000 }
+    ],
+    listAllSessions: async () => [
+      {
+        sessionId: 's-1',
+        cwd: '/Users/you/demo-repo',
+        title: 'Refactor the auth module',
+        firstPrompt: 'Refactor the auth module',
+        gitBranch: 'main',
+        lastModified: Date.now() - 3600_000
+      },
+      {
+        sessionId: 's-cli',
+        cwd: '/Users/you/other-project',
+        title: 'Debug flaky integration test (from terminal)',
+        firstPrompt: 'The integration suite is flaky, help me debug it',
+        gitBranch: 'fix/flaky-tests',
+        lastModified: Date.now() - 2 * 86400_000
+      }
     ],
     getSessionSummaries: async (): Promise<SessionCard[]> => {
       const provider = 'claude' as const
@@ -448,6 +493,7 @@ function install(): void {
       }
     ],
     getRecentScreenshot: async () => null,
+    getGitDiff: async () => ({ files: [], available: true }),
     focusWindow: async (): Promise<void> => {
       window.focus()
     },
