@@ -50,7 +50,7 @@ function fuzzyScore(query: string, text: string): number {
 }
 
 /**
- * Global command palette (⌘K / ⌘⇧P). Filters a flat command list with a fuzzy
+ * Global command palette (⌘P / ⌘⇧P). Filters a flat command list with a fuzzy
  * matcher, groups results, and supports full keyboard control: ↑/↓ to move,
  * Enter to run, Esc to dismiss. Selecting a command closes the palette.
  */
