@@ -1,5 +1,6 @@
 import type { AuthInfo, SessionStatus } from '../../shared/ipc'
 import { contextWindowFor, formatTokens } from '../../shared/schema'
+import { IS_MAC, TRAFFIC_LIGHT_INSET } from '../lib/platform'
 import { TAB_DND_MIME } from './Pane'
 
 const STATUS_META: Record<SessionStatus, { label: string; color: string; pulse?: boolean }> = {
@@ -36,10 +37,6 @@ interface Props {
    */
   reorderId?: string
 }
-
-// macOS uses an inset title bar (hiddenInset), so when the sidebar is hidden the
-// leftmost status bar must leave room for the traffic lights at the top-left.
-const IS_MAC = typeof navigator !== 'undefined' && navigator.platform.toUpperCase().includes('MAC')
 
 // Warm/red as the window fills; calm gray-blue while there's headroom.
 function gaugeColor(pct: number): string {
@@ -102,7 +99,7 @@ export function StatusBar({
       className={`${
         reorderable ? 'no-drag cursor-grab active:cursor-grabbing' : 'app-drag'
       } flex items-center gap-3 px-4 h-11 border-b border-ink-800 bg-ink-900/90 text-[12px] select-none`}
-      style={onShowSidebar && IS_MAC ? { paddingLeft: 76 } : undefined}
+      style={onShowSidebar && IS_MAC ? { paddingLeft: TRAFFIC_LIGHT_INSET } : undefined}
     >
       {onShowSidebar && (
         <button
