@@ -1,8 +1,9 @@
 import { execFile } from 'node:child_process'
 import { join } from 'node:path'
-import { app, BrowserWindow, nativeImage, shell } from 'electron'
+import { app, BrowserWindow, dialog, nativeImage, shell } from 'electron'
 import { IPC } from '../shared/ipc'
 import { registerIpc } from './ipc'
+import type { SessionManager } from './sessions/SessionManager'
 
 // Set the app name as early as possible (before `ready` / any menu is built) so
 // the macOS menu bar, About/Hide/Quit items, and notifications read "Tesseract"
@@ -17,6 +18,34 @@ app.setName('Tesseract')
 app.setPath('userData', join(app.getPath('appData'), 'claude-workspace'))
 
 let mainWindow: BrowserWindow | null = null
+
+/** The live session registry, set once IPC is wired at startup. */
+let manager: SessionManager | null = null
+
+/**
+ * Set once the user has confirmed quitting past in-progress sessions (or once a
+ * quit with no busy sessions is underway). Gates the close/quit guards so the
+ * confirmation dialog shows exactly once and the second, real close proceeds.
+ */
+let quitConfirmed = false
+
+/**
+ * Ask the user whether to abandon in-progress sessions. Resolves true if they
+ * chose to quit anyway. Shown modally over the given window.
+ */
+async function confirmQuitWhileBusy(win: BrowserWindow): Promise<boolean> {
+  const { response } = await dialog.showMessageBox(win, {
+    type: 'warning',
+    buttons: ['Quit anyway', 'Keep working'],
+    defaultId: 1,
+    cancelId: 1,
+    title: 'Sessions in progress',
+    message: 'Some sessions are still working.',
+    detail:
+      'One or more sessions are mid-task. Quitting now will stop them and lose any in-flight work. Are you sure you want to quit?'
+  })
+  return response === 0
+}
 
 /** App icon shipped at <root>/build/icon.png (empty image if missing — never throws). */
 const appIcon = nativeImage.createFromPath(join(app.getAppPath(), 'build', 'icon.png'))
@@ -56,6 +85,29 @@ function createWindow(): void {
   })
 
   mainWindow.on('ready-to-show', () => mainWindow?.show())
+
+  // Drop the reference once the window is gone. Electron leaves `mainWindow`
+  // pointing at a destroyed BrowserWindow after 'closed', and any later call on
+  // it (or via the registerIpc getter) throws "Object has been destroyed".
+  mainWindow.on('closed', () => {
+    mainWindow = null
+  })
+
+  // Guard the window against closing while a session is mid-task. Prevent the
+  // close, ask the user, and only really close if they confirm. This also
+  // intercepts the Cmd/Ctrl+Q quit path: cancelling the window close aborts the
+  // quit, so we never tear sessions down without asking first.
+  mainWindow.on('close', (event) => {
+    if (quitConfirmed || !manager?.hasBusySessions()) return
+    event.preventDefault()
+    const win = mainWindow
+    if (!win || win.isDestroyed()) return
+    void confirmQuitWhileBusy(win).then((quit) => {
+      if (!quit || win.isDestroyed()) return
+      quitConfirmed = true
+      win.close()
+    })
+  })
 
   // ⌘W / Ctrl+W must close the focused pane (or the tab, if it's the last one)
   // — not the window. The default menu's "Close Window" accelerator handles
@@ -103,7 +155,13 @@ if (!app.requestSingleInstanceLock()) {
   app.quit()
 } else {
   app.on('second-instance', () => {
-    if (!mainWindow) return
+    // On macOS closing the window leaves the app running, so a second launch can
+    // arrive with no live window. Reopen one instead of no-oping — and never
+    // touch a destroyed handle, which is what threw here before.
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      void app.whenReady().then(() => createWindow())
+      return
+    }
     if (mainWindow.isMinimized()) mainWindow.restore()
     mainWindow.show()
     mainWindow.focus()
@@ -118,7 +176,7 @@ if (!app.requestSingleInstanceLock()) {
       app.dock.setIcon(appIcon)
     }
 
-    const manager = registerIpc(() => mainWindow)
+    manager = registerIpc(() => mainWindow)
 
     createWindow()
 
@@ -127,8 +185,22 @@ if (!app.requestSingleInstanceLock()) {
     })
 
     // Tear down every live session's subprocess on quit so nothing is orphaned.
-    app.on('before-quit', () => {
-      void manager.closeAll()
+    // But if a session is mid-task, confirm first: Cmd/Ctrl+Q reaches here
+    // before any window 'close' fires, so preventing the quit here (and only
+    // re-quitting once confirmed) keeps sessions alive until the user decides.
+    app.on('before-quit', (event) => {
+      if (!quitConfirmed && manager?.hasBusySessions()) {
+        event.preventDefault()
+        const win = mainWindow
+        if (!win || win.isDestroyed()) return
+        void confirmQuitWhileBusy(win).then((quit) => {
+          if (!quit) return
+          quitConfirmed = true
+          app.quit()
+        })
+        return
+      }
+      void manager?.closeAll()
     })
   })
 
