@@ -125,9 +125,16 @@ function settleStreaming(items: TranscriptItem[]): TranscriptItem[] {
     .map((it) => {
       if (it.kind !== 'message') return it
       let changed = false
-      const blocks = it.message.blocks.map((b) => {
+      const blocks = it.message.blocks.flatMap((b) => {
+        // A thinking block still streaming when the turn was interrupted has no
+        // settled reasoning worth showing — drop it rather than freeze a
+        // dangling "Thinking…"/"Thought" in the transcript.
+        if (b.kind === 'thinking' && !b.done) {
+          changed = true
+          return []
+        }
         let nb = b
-        if ((nb.kind === 'tool_use' || nb.kind === 'thinking') && !nb.done) {
+        if (nb.kind === 'tool_use' && !nb.done) {
           nb = { ...nb, done: true }
           changed = true
         }
@@ -164,6 +171,17 @@ function settleStreaming(items: TranscriptItem[]): TranscriptItem[] {
       })
       if (!changed) return it
       return { kind: 'message' as const, message: { ...it.message, blocks } }
+    })
+    .filter((it) => {
+      // Dropping an in-progress thinking block can leave an assistant message
+      // with no blocks — remove it so MessageView doesn't render a phantom
+      // "thinking…" placeholder for a turn the user stopped.
+      const empty =
+        it.kind === 'message' &&
+        it.message.role === 'assistant' &&
+        it.message.blocks.length === 0
+      if (empty) dirty = true
+      return !empty
     })
 
   if (synthesized.length) dirty = true

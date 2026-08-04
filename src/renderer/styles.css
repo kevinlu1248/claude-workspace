@@ -185,6 +185,25 @@ body {
   animation: pulse-dot 1.2s ease-in-out infinite;
 }
 
+@keyframes tool-reveal {
+  from {
+    opacity: 0;
+    transform: translateY(-2px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.tool-reveal {
+  animation: tool-reveal 0.18s ease-out;
+}
+@media (prefers-reduced-motion: reduce) {
+  .tool-reveal {
+    animation: none;
+  }
+}
+
 @keyframes spin {
   to {
     transform: rotate(360deg);

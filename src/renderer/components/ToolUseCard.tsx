@@ -118,7 +118,7 @@ function ExpandableTool({
           {/* The wrapper itself doesn't scroll — each inner body owns a single
               gated scroll container (see scrollGate.ts), so there's never a
               scrollable nested inside a scrollable. mousedown arms the gate. */}
-          <div className="mt-1 mb-2" onMouseDown={() => setScrollable(true)}>
+          <div className="tool-reveal mt-1 mb-2" onMouseDown={() => setScrollable(true)}>
             {expanded}
           </div>
         </ScrollGateContext.Provider>

@@ -54,7 +54,7 @@ export function ToolResultCard({ result }: { result: UiToolResult }) {
         </span>
       </button>
       {open && (
-        <div className="mt-1 mb-2 ml-3">
+        <div className="tool-reveal mt-1 mb-2 ml-3">
           <ToolResultBody result={result} />
         </div>
       )}

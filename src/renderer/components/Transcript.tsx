@@ -13,6 +13,11 @@ const STICK_THRESHOLD = 120
 // fade only disappears once there's genuinely nothing left to scroll into.
 const BOTTOM_EPSILON = 8
 
+// When the user scrolls *up* while parked at the bottom of a live stream,
+// pause autoscroll for this long so a fast burst of new content can't yank
+// them straight back down before they've had a chance to scroll away.
+const AUTOSCROLL_SUPPRESS_MS = 1000
+
 export function Transcript({
   items,
   onAtBottomChange,
@@ -24,12 +29,26 @@ export function Transcript({
   onEditMessage?: (messageId: string, text: string, images: UiImage[]) => void
 }) {
   const scroller = useRef<HTMLDivElement>(null)
+  // scrollTop as of the last scroll event, used to tell an upward scroll (the
+  // user pulling away from the bottom) apart from the downward jumps autoscroll
+  // makes itself.
+  const lastScrollTop = useRef(0)
+  // Timestamp until which autoscroll stays parked after an upward scroll.
+  const suppressAutoscrollUntil = useRef(0)
 
   // Report whether the scroller is parked at (or within a hair of) the bottom,
-  // so the parent can hide the soft fade when there's nothing more below.
+  // so the parent can hide the soft fade when there's nothing more below. Also
+  // detects a user-initiated upward scroll and briefly suppresses autoscroll so
+  // a live stream can't fight the user as they pull away from the bottom.
   const reportAtBottom = useCallback(() => {
     const el = scroller.current
     if (!el) return
+    // A drop in scrollTop means the user (or wheel/trackpad) moved up; the
+    // autoscroll effect only ever increases scrollTop, so it won't trip this.
+    if (el.scrollTop < lastScrollTop.current - 1) {
+      suppressAutoscrollUntil.current = Date.now() + AUTOSCROLL_SUPPRESS_MS
+    }
+    lastScrollTop.current = el.scrollTop
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight
     onAtBottomChange?.(distanceFromBottom <= BOTTOM_EPSILON)
   }, [onAtBottomChange])
@@ -66,7 +85,11 @@ export function Transcript({
     const el = scroller.current
     if (!el) return
     const distanceFromOldBottom = prevHeight.current - el.scrollTop - el.clientHeight
-    if (distanceFromOldBottom < STICK_THRESHOLD) el.scrollTop = el.scrollHeight
+    const suppressed = Date.now() < suppressAutoscrollUntil.current
+    if (!suppressed && distanceFromOldBottom < STICK_THRESHOLD) {
+      el.scrollTop = el.scrollHeight
+      lastScrollTop.current = el.scrollTop
+    }
     prevHeight.current = el.scrollHeight
     reportAtBottom()
   }, [items, reportAtBottom])
@@ -78,7 +101,7 @@ export function Transcript({
       // Marks the transcript content region so the selection popover only offers
       // "Talk about this" for text selected here (not the composer/status bar).
       data-transcript-root
-      className="flex-1 overflow-y-auto px-6 pt-6 pb-20"
+      className="flex-1 overflow-y-auto px-6 pt-6 pb-32"
     >
       <div className="max-w-3xl mx-auto space-y-5">
         {items.map((item, i) =>
