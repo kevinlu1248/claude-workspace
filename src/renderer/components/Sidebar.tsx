@@ -1,16 +1,17 @@
-import { useState } from 'react'
-import { LuGitBranch, LuRotateCw } from 'react-icons/lu'
-import type { BackendProvider, SessionStatus } from '../../shared/ipc'
+import { useEffect, useState } from 'react'
+import { LuGitBranch, LuRotateCw, LuSettings } from 'react-icons/lu'
+import type { BackendProvider, SessionStatus, TranscriptItem } from '../../shared/ipc'
+import { parseToolInput } from '../../shared/schema'
+import type { SessionState } from '../state/sessionStore'
 import { dotFor, type DotState, type Tab } from '../state/workspaceStore'
+import { IS_MAC, TRAFFIC_LIGHT_INSET } from '../lib/platform'
 import { TAB_DND_MIME } from './Pane'
-
-// macOS uses an inset title bar (hiddenInset), so the traffic-light buttons
-// sit in the top-left. The sidebar header must leave room for them.
-const IS_MAC = typeof navigator !== 'undefined' && navigator.platform.toUpperCase().includes('MAC')
 
 interface Props {
   tabs: Tab[]
   statuses: Record<string, SessionStatus>
+  /** Per-session state, keyed by localId — used to derive each row's activity subtext. */
+  sessions: Record<string, SessionState>
   activeId: string | null
   onSelect: (localId: string) => void
   onUnarchive: (localId: string) => void
@@ -18,10 +19,14 @@ interface Props {
   onClose: (localId: string) => void
   /** Permanently remove an archived tab (tears down its session). */
   onDelete: (localId: string) => void
+  /** Reorder a tab within its workspace group via sidebar drag-and-drop. */
+  onReorder: (draggedId: string, targetId: string, before: boolean) => void
   /** Open the picker to add a brand-new workspace (repo). */
   onNew: () => void
   /** Restart the whole app — frontend + backend. */
   onRestart: () => void
+  /** Open the Settings page (hooks viewer, etc.). */
+  onOpenSettings: () => void
   /** Start a new chat inside an already-open workspace, no picker. */
   onNewInWorkspace: (cwd: string, provider: BackendProvider) => void
   /** Create a git worktree off a workspace and open a session in it. */
@@ -55,6 +60,132 @@ function basename(p: string): string {
   return parts[parts.length - 1] || p
 }
 
+/**
+ * Flatten a snippet of Markdown into plain, natural-reading text for a one-line
+ * preview: unwrap links/images to their visible text, drop emphasis, heading,
+ * list and code markers, and collapse all whitespace to single spaces. Kept
+ * deliberately light — snake_case identifiers and the like survive intact.
+ */
+function stripMarkdown(md: string): string {
+  return (
+    md
+      // fenced code fences — keep the code text, drop the ``` lines
+      .replace(/```[^\n]*/g, '')
+      // images ![alt](url) → alt, then links [text](url) / [text][ref] → text
+      .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+      .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+      .replace(/\[([^\]]*)\]\[[^\]]*\]/g, '$1')
+      // inline code `code` → code
+      .replace(/`([^`]+)`/g, '$1')
+      // emphasis / strikethrough — only when they actually wrap content, so
+      // identifiers like some_var and glob *.ts are left alone
+      .replace(/\*\*([^*]+)\*\*/g, '$1')
+      .replace(/__([^_]+)__/g, '$1')
+      .replace(/~~([^~]+)~~/g, '$1')
+      .replace(/\*([^*\n]+)\*/g, '$1')
+      .replace(/(?<![A-Za-z0-9_])_([^_\n]+)_(?![A-Za-z0-9_])/g, '$1')
+      // line-leading markers: headings, blockquotes, list bullets, numbering
+      .replace(/^\s{0,3}(?:#{1,6}\s+|>\s?|[-*+]\s+|\d+\.\s+)/gm, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+  )
+}
+
+/** Natural, present-tense phrasing for the common tools, keyed by lowercase name. */
+const TOOL_VERB: Record<string, string> = {
+  read: 'Reading',
+  edit: 'Editing',
+  multiedit: 'Editing',
+  write: 'Writing',
+  notebookedit: 'Editing',
+  bash: 'Running',
+  grep: 'Searching for',
+  glob: 'Looking for',
+  webfetch: 'Fetching',
+  websearch: 'Searching the web for',
+  task: 'Working on',
+  agent: 'Working on',
+  todowrite: 'Updating the task list'
+}
+
+/** A natural one-liner describing what a tool call is doing (e.g. "Reading Sidebar.tsx"). */
+function toolSubtext(name: string, inputJson: string): string {
+  const verb = TOOL_VERB[name.toLowerCase()]
+  const input = parseToolInput(inputJson)
+  const str = (v: unknown): string =>
+    typeof v === 'string' ? v.replace(/\s+/g, ' ').trim() : ''
+  if (!input) return verb ?? name
+  const path = str(input.file_path) || str(input.path) || str(input.notebook_path)
+  const detail =
+    str(input.command) ||
+    str(input.pattern) ||
+    str(input.query) ||
+    str(input.url) ||
+    str(input.description) ||
+    str(input.prompt)
+  const target = path ? basename(path) : detail
+  const label = verb ?? name
+  return target ? `${label} ${target}` : label
+}
+
+/**
+ * Gray subtext for a sidebar row: the most recent thing the agent did — its
+ * latest reply text, or the last tool it invoked — flattened to one natural
+ * line. Markdown markers are stripped so the preview reads like prose rather
+ * than raw source. Returns '' when there's nothing to show yet.
+ */
+function sessionSubtext(items: TranscriptItem[] | undefined): string {
+  if (!items) return ''
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i]
+    if (it.kind !== 'message') continue
+    const blocks = it.message.blocks
+    for (let j = blocks.length - 1; j >= 0; j--) {
+      const b = blocks[j]
+      if (b.kind === 'text' && b.text.trim()) {
+        const clean = stripMarkdown(b.text)
+        if (!clean) continue
+        return (it.message.role === 'user' ? 'You: ' : '') + clean
+      }
+      if (b.kind === 'tool_use') return toolSubtext(b.name, b.inputJson)
+    }
+  }
+  return ''
+}
+
+/** A ticking clock: re-renders the caller every `intervalMs` so relative times stay fresh. */
+function useNow(intervalMs: number): number {
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), intervalMs)
+    return () => clearInterval(id)
+  }, [intervalMs])
+  return now
+}
+
+/** Timestamp of the user's most recent message in a transcript, or null if they haven't spoken yet. */
+function lastUserTs(items: TranscriptItem[] | undefined): number | null {
+  if (!items) return null
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i]
+    if (it.kind === 'message' && it.message.role === 'user') return it.message.ts
+  }
+  return null
+}
+
+/** Compact "time ago" for the sidebar (e.g. "now", "5m", "2h", "3d", "2w"). */
+function formatSince(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000))
+  if (s < 45) return 'now'
+  const m = Math.round(s / 60)
+  if (m < 60) return `${m}m`
+  const h = Math.round(m / 60)
+  if (h < 24) return `${h}h`
+  const d = Math.round(h / 24)
+  if (d < 7) return `${d}d`
+  return `${Math.round(d / 7)}w`
+}
+
 function Dot({ state }: { state: DotState }) {
   if (state === 'none') return <span className="inline-block w-2 h-2 shrink-0" />
   return (
@@ -74,8 +205,11 @@ function TabRow({
   onUnarchive,
   onClose,
   onDelete,
+  onReorder,
   archived,
-  showCwd
+  showCwd,
+  subtext,
+  ago
 }: {
   tab: Tab
   status: SessionStatus
@@ -83,11 +217,24 @@ function TabRow({
   archived: boolean
   /** Archived rows live outside their workspace group, so they show the cwd. */
   showCwd: boolean
+  /** Gray one-liner of the agent's most recent message / tool activity. */
+  subtext: string
+  /** Compact "time since your last message" (e.g. "5m"); '' when you haven't spoken yet. */
+  ago: string
   onSelect: (id: string) => void
   onUnarchive: (id: string) => void
   onClose: (id: string) => void
   onDelete: (id: string) => void
+  /**
+   * Reorder handler for sidebar drag-and-drop: drop `draggedId` before/after
+   * this row within the workspace group. Omitted for rows that don't support
+   * reordering (e.g. archived), which then act only as split-drag sources.
+   */
+  onReorder?: (draggedId: string, targetId: string, before: boolean) => void
 }) {
+  // Which edge (top/bottom) a valid tab drag is hovering over — drives the
+  // accent insertion line. Null when nothing is dragging onto this row.
+  const [dropEdge, setDropEdge] = useState<'before' | 'after' | null>(null)
   return (
     <div
       onClick={() => onSelect(tab.localId)}
@@ -96,14 +243,58 @@ function TabRow({
         e.dataTransfer.setData(TAB_DND_MIME, tab.localId)
         e.dataTransfer.effectAllowed = 'move'
       }}
-      title="Drag into the conversation area to open a split pane"
-      className={`group flex items-center gap-2 px-2.5 py-2 rounded-lg cursor-pointer transition-colors ${
+      onDragOver={
+        onReorder
+          ? (e) => {
+              if (!e.dataTransfer.types.includes(TAB_DND_MIME)) return
+              e.preventDefault()
+              e.dataTransfer.dropEffect = 'move'
+              const rect = e.currentTarget.getBoundingClientRect()
+              setDropEdge(e.clientY - rect.top < rect.height / 2 ? 'before' : 'after')
+            }
+          : undefined
+      }
+      onDragLeave={onReorder ? () => setDropEdge(null) : undefined}
+      onDrop={
+        onReorder
+          ? (e) => {
+              const draggedId = e.dataTransfer.getData(TAB_DND_MIME)
+              const rect = e.currentTarget.getBoundingClientRect()
+              const before = e.clientY - rect.top < rect.height / 2
+              setDropEdge(null)
+              if (!draggedId || draggedId === tab.localId) return
+              // Handled here — don't let the drop bubble to a pane (split) target.
+              e.preventDefault()
+              e.stopPropagation()
+              onReorder(draggedId, tab.localId, before)
+            }
+          : undefined
+      }
+      title="Drag to reorder, or into the conversation area to open a split pane"
+      className={`group relative flex items-center gap-2 px-2.5 py-2 rounded-lg cursor-pointer transition-colors ${
         active ? 'bg-ink-700' : 'hover:bg-ink-800'
       }`}
     >
-      <Dot state={dotFor(status, tab.unread)} />
+      {dropEdge && (
+        <div
+          className={`absolute left-1 right-1 h-0.5 bg-accent rounded-full ${
+            dropEdge === 'before' ? '-top-0.5' : '-bottom-0.5'
+          }`}
+        />
+      )}
       <div className="flex-1 min-w-0">
-        <div className="text-[13px] text-ink-100 truncate">{tab.title}</div>
+        <div className="flex items-baseline gap-2">
+          <div className="flex-1 min-w-0 text-[13px] text-ink-100 truncate">{tab.title}</div>
+          {ago && (
+            <div
+              className="shrink-0 text-[10px] text-ink-500 tabular-nums"
+              title="Time since your last message"
+            >
+              {ago}
+            </div>
+          )}
+        </div>
+        {subtext && <div className="text-[11px] text-ink-500 truncate">{subtext}</div>}
         {(showCwd || tab.queued.length > 0) && (
           <div className="text-[11px] text-ink-500 truncate font-mono">
             {showCwd && basename(tab.cwd)}
@@ -140,6 +331,10 @@ function TabRow({
           ✕
         </button>
       </div>
+      {/* Status dot sits at the row's right edge, vertically centered. */}
+      <span className="shrink-0">
+        <Dot state={dotFor(status, tab.unread)} />
+      </span>
     </div>
   )
 }
@@ -216,11 +411,14 @@ function groupByWorkspace(tabs: Tab[]): WorkspaceGroup[] {
     if (arr) arr.push(t)
     else map.set(key, [t])
   }
+  // Preserve the tabs array order within each group (creation order by default;
+  // drag-and-drop reordering via `moveTab` rewrites it). Groups float by most
+  // recent seq. Mirrors `visibleTabOrder` — keep the two in sync.
   return [...map.values()]
     .map((ts) => ({
       cwd: ts[0].cwd,
       provider: ts[0].provider,
-      tabs: ts.slice().sort((a, b) => a.seq - b.seq),
+      tabs: ts,
       recent: Math.max(...ts.map((t) => t.seq))
     }))
     .sort((a, b) => b.recent - a.recent)
@@ -229,13 +427,16 @@ function groupByWorkspace(tabs: Tab[]): WorkspaceGroup[] {
 export function Sidebar({
   tabs,
   statuses,
+  sessions,
   activeId,
   onSelect,
   onUnarchive,
   onClose,
   onDelete,
+  onReorder,
   onNew,
   onRestart,
+  onOpenSettings,
   onNewInWorkspace,
   onCreateWorktree,
   hiddenWorkspaces,
@@ -248,6 +449,12 @@ export function Sidebar({
 }: Props) {
   const [showArchived, setShowArchived] = useState(false)
   const [showHidden, setShowHidden] = useState(false)
+  // Ticks every 30s so each row's "time since your last message" stays current.
+  const now = useNow(30_000)
+  const sinceUser = (localId: string): string => {
+    const ts = lastUserTs(sessions[localId]?.items)
+    return ts == null ? '' : formatSince(now - ts)
+  }
   // The workspace group (keyed by `provider:cwd`) whose worktree prompt is open.
   const [worktreeFor, setWorktreeFor] = useState<string | null>(null)
   const isHidden = (cwd: string): boolean => hiddenWorkspaces.includes(cwd)
@@ -280,9 +487,16 @@ export function Sidebar({
     >
       <div
         className="app-drag h-11 flex items-center gap-2 px-3 border-b border-ink-800"
-        style={IS_MAC ? { paddingLeft: 76 } : undefined}
+        style={IS_MAC ? { paddingLeft: TRAFFIC_LIGHT_INSET } : undefined}
       >
         <img src="/icon.svg" alt="Tesseract" className="w-5 h-5 rounded-md shrink-0" />
+        <button
+          onClick={onOpenSettings}
+          title="Settings (⌘,)"
+          className="no-drag ml-auto grid place-items-center px-1.5 py-1 rounded-lg text-ink-400 hover:text-ink-100 hover:bg-ink-800 transition-colors"
+        >
+          <LuSettings size={14} aria-hidden />
+        </button>
         <button
           onClick={() => {
             // Both dev and packaged now do a full rebuild + relaunch (dev spawns
@@ -291,7 +505,7 @@ export function Sidebar({
               onRestart()
           }}
           title="Rebuild and restart the app (frontend + backend)"
-          className="no-drag ml-auto grid place-items-center px-1.5 py-1 rounded-lg text-ink-400 hover:text-ink-100 hover:bg-ink-800 transition-colors"
+          className="no-drag ml-1.5 grid place-items-center px-1.5 py-1 rounded-lg text-ink-400 hover:text-ink-100 hover:bg-ink-800 transition-colors"
         >
           <LuRotateCw size={14} aria-hidden />
         </button>
@@ -331,10 +545,13 @@ export function Sidebar({
               active={tab.localId === activeId}
               archived={false}
               showCwd={false}
+              subtext={sessionSubtext(sessions[tab.localId]?.items)}
+              ago={sinceUser(tab.localId)}
               onSelect={onSelect}
               onUnarchive={onUnarchive}
               onClose={onClose}
               onDelete={onDelete}
+              onReorder={onReorder}
             />
           )
           return (
@@ -417,6 +634,8 @@ export function Sidebar({
                   active={tab.localId === activeId}
                   archived
                   showCwd
+                  subtext={sessionSubtext(sessions[tab.localId]?.items)}
+                  ago={sinceUser(tab.localId)}
                   onSelect={onSelect}
                   onUnarchive={onUnarchive}
                   onClose={onClose}
