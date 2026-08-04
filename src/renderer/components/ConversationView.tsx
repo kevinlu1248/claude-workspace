@@ -53,6 +53,9 @@ interface Props {
   onAnswerQuestion: (requestId: string, answer: QuestionAnswer) => void
   /** Resume a prior conversation (clicked from the recent-conversations cards). */
   onResumeConversation: (sessionId: string) => void
+  /** Open the cross-repo "Import from Claude Code" browser (continue any thread,
+   *  including ones started in the terminal). Shown on the empty launcher. */
+  onImport?: () => void
   /** Present only on the leftmost pane while the sidebar is hidden — reveals it. */
   onShowSidebar?: () => void
 }
@@ -83,6 +86,7 @@ export function ConversationView({
   onAnswerPermission,
   onAnswerQuestion,
   onResumeConversation,
+  onImport,
   onShowSidebar
 }: Props) {
   const empty = session.items.length === 0
@@ -348,6 +352,15 @@ export function ConversationView({
                 <p className="mt-1.5 text-[13px] text-ink-400">
                   Describe a task, or pick up where you left off below.
                 </p>
+                {onImport && (
+                  <button
+                    onClick={onImport}
+                    className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-ink-800 bg-ink-900 px-3 py-1.5 text-[12.5px] font-medium text-ink-300 transition-colors hover:border-ink-600 hover:text-ink-100"
+                  >
+                    Import from Claude Code
+                    <span className="text-ink-500">— continue a terminal thread</span>
+                  </button>
+                )}
               </div>
             </div>
           )}

@@ -6,11 +6,13 @@ interface Props {
   onResume: (cwd: string, sessionId: string, yolo: boolean, provider: BackendProvider) => void
   /** When opening an extra tab alongside existing ones, allow backing out. */
   onCancel?: () => void
+  /** Open the "Import from Claude Code" browser (continue any past thread). */
+  onImport?: () => void
   /** Pre-select this workspace (e.g. the current session's cwd) instead of forcing a pick. */
   defaultCwd?: string
 }
 
-export function StartScreen({ onNew, onResume, onCancel, defaultCwd }: Props) {
+export function StartScreen({ onNew, onResume, onCancel, onImport, defaultCwd }: Props) {
   const [repo, setRepo] = useState<string | null>(defaultCwd ?? null)
   const [sessions, setSessions] = useState<SessionSummary[]>([])
   const [loading, setLoading] = useState(false)
@@ -56,12 +58,23 @@ export function StartScreen({ onNew, onResume, onCancel, defaultCwd }: Props) {
         </p>
 
         {!repo ? (
-          <button
-            onClick={pick}
-            className="w-full px-4 py-3 rounded-xl bg-accent hover:bg-[#5b97f5] text-ink-950 font-semibold transition-colors"
-          >
-            Open a repository…
-          </button>
+          <div className="space-y-3">
+            <button
+              onClick={pick}
+              className="w-full px-4 py-3 rounded-xl bg-accent hover:bg-[#5b97f5] text-ink-950 font-semibold transition-colors"
+            >
+              Open a repository…
+            </button>
+            {onImport && (
+              <button
+                onClick={onImport}
+                className="w-full px-4 py-2.5 rounded-xl border border-ink-800 bg-ink-900 hover:border-ink-600 text-ink-200 text-[13px] font-medium transition-colors"
+              >
+                Import from Claude Code…
+                <span className="text-ink-500"> — continue a terminal thread</span>
+              </button>
+            )}
+          </div>
         ) : (
           <div className="space-y-4">
             <div className="flex items-center justify-between gap-3">
@@ -138,6 +151,15 @@ export function StartScreen({ onNew, onResume, onCancel, defaultCwd }: Props) {
                 )}
               </div>
             </div>
+
+            {onImport && (
+              <button
+                onClick={onImport}
+                className="w-full px-4 py-2.5 rounded-xl border border-ink-800 bg-ink-900 hover:border-ink-600 text-ink-200 text-[13px] font-medium transition-colors"
+              >
+                Import a thread from another repo…
+              </button>
+            )}
           </div>
         )}
       </div>
