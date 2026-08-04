@@ -3,9 +3,17 @@
  *
  * Generating a summary costs a model round-trip, so we do it once per
  * conversation and remember the result across app restarts in a small JSON file
- * under userData. An entry is keyed by sessionId and tagged with the
- * conversation's lastModified time: when a conversation grows (lastModified
- * advances), its cached summary is considered stale and regenerated.
+ * under userData. An entry is keyed by sessionId.
+ *
+ * Freshness is NOT gated on the conversation's mtime. mtime advances for reasons
+ * unrelated to the summary needing an update — trailing SDK writes after the
+ * last turn, the lazy generator snapshotting mtime before its model call
+ * finishes, resuming/reading a session — so an exact-mtime check made the
+ * new-message screen regenerate cards on nearly every visit. Instead, once a
+ * summary exists we keep serving it, and the live-session path
+ * (SessionManager.summarizeSession, run on every task completion) overwrites the
+ * entry when a conversation actually changes. The stored `lastModified` is
+ * retained as metadata for debugging / future smarter invalidation.
  */
 import { app } from 'electron'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
@@ -38,12 +46,10 @@ export class SummaryCache {
     return this.cache
   }
 
-  /** Return the cached summary iff it exists and matches the conversation's mtime. */
-  async getFresh(sessionId: string, lastModified: number): Promise<CachedSummary | null> {
+  /** Return the cached summary if one exists (not gated on mtime — see file header). */
+  async get(sessionId: string): Promise<CachedSummary | null> {
     const cache = await this.load()
-    const hit = cache[sessionId]
-    if (hit && hit.lastModified === lastModified) return hit
-    return null
+    return cache[sessionId] ?? null
   }
 
   async set(sessionId: string, value: CachedSummary): Promise<void> {

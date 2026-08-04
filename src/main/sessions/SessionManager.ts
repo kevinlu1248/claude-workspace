@@ -7,17 +7,25 @@
  * each session its own git worktree here without changing the adapter or UI.
  */
 import { randomUUID } from 'node:crypto'
+import { readFileSync, realpathSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { isAbsolute, resolve, sep } from 'node:path'
 import type {
   AnswerPermissionArgs,
   AnswerQuestionArgs,
+  GitDiffMode,
+  GitDiffResult,
+  ImportableSession,
   SendArgs,
   SessionCard,
   SessionCardUpdate,
   SessionEventEnvelope,
+  SessionStatus,
   SessionSummary,
   StartSessionArgs,
   BackendProvider
 } from '../../shared/ipc'
+import { computeGitDiff } from './gitDiff'
 import { historyToItems, type PersistedMessage, type TranscriptItem } from '../../shared/schema'
 import { AgentSdkAdapter } from '../backend/AgentSdkAdapter'
 import type { BackendAdapter } from '../backend/BackendAdapter'
@@ -55,13 +63,71 @@ function isUserProse(m: PersistedMessage): boolean {
   })
 }
 
+/**
+ * Temp-dir roots to hide from the cross-project import list. Tesseract's
+ * throwaway title/summary generations run with `cwd: os.tmpdir()` (see
+ * generateTitle.ts / generateSummary.ts), so they persist as sessions under the
+ * temp dir and would otherwise pollute the importable list. We match against
+ * both the raw tmpdir and its realpath (on macOS tmpdir() is `/var/folders/…`
+ * while the SDK records the resolved `/private/var/folders/…`).
+ */
+const TMP_ROOTS: string[] = (() => {
+  const raw = tmpdir()
+  const roots = new Set([raw])
+  try {
+    roots.add(realpathSync(raw))
+  } catch {
+    // realpath can fail on exotic setups — the raw path still catches most.
+  }
+  return [...roots]
+})()
+
+/** Whether a session's cwd is inside a temp-dir root (a throwaway session). */
+function isUnderTmp(cwd: string): boolean {
+  return TMP_ROOTS.some((root) => cwd === root || cwd.startsWith(root + sep))
+}
+
+/**
+ * Session-tag marker stamped onto every thread Tesseract itself creates (via the
+ * SDK's `tagSession`, which appends a tag entry to the session's JSONL). The
+ * import picker ("Import from Claude Code") lists only threads created OUTSIDE
+ * Tesseract — i.e. by the `claude` CLI — so we hide any session carrying this
+ * tag. Sessions created by older Tesseract builds predate the tag and can't be
+ * marked retroactively, so they remain visible in the import list.
+ */
+const TESSERACT_TAG = 'tesseract'
+
 interface SessionRecord {
   localId: string
   adapter: BackendAdapter
   provider: BackendProvider
   cwd: string
   sdkSessionId?: string
+  /**
+   * The last status emitted by this session's adapter. Tracked here (not just
+   * in the renderer) so the main process can tell, on window close / quit,
+   * whether any session is mid-turn and warrant an "are you sure?" prompt.
+   */
+  status?: SessionStatus
+  /**
+   * Files touched by this session's file-editing tool calls, keyed by absolute
+   * path → the file's content the FIRST time it was touched this session (null
+   * if it didn't exist yet). Powers the diff sidebar's "session" mode. Captured
+   * synchronously in canUseTool, before the edit is applied (see recordToolUse).
+   */
+  touchedFiles: Map<string, string | null>
 }
+
+/** File-editing tools whose `file_path` we snapshot for the session diff. */
+const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit'])
+
+/**
+ * Statuses where a session is mid-turn (actively working or blocked on the
+ * user). Mirrors the renderer's BUSY set in workspaceStore.ts — quitting while
+ * any session is in one of these states would kill in-flight work, so we prompt
+ * first. 'starting'/'suspended'/'idle'/terminal states are all safe to close.
+ */
+const BUSY_STATUSES = new Set<SessionStatus>(['connecting', 'running', 'awaiting-permission'])
 
 export class SessionManager {
   private sessions = new Map<string, SessionRecord>()
@@ -94,15 +160,79 @@ export class SessionManager {
       adapter,
       provider,
       cwd: opts.cwd,
-      sdkSessionId: opts.resumeSessionId
+      sdkSessionId: opts.resumeSessionId,
+      touchedFiles: new Map()
     }
     this.sessions.set(localId, record)
+    // Tag brand-new Claude threads as Tesseract-created so the import picker can
+    // exclude them (it lists only CLI-created threads). Resumes/revives carry a
+    // resumeSessionId and are skipped — an already-tagged Tesseract thread keeps
+    // its tag, and an imported CLI thread must stay untagged so it remains
+    // importable. Only the first sdk_session (a new thread's id is unknown until
+    // the subprocess materializes) triggers the tag; later inits are ignored.
+    const isFreshClaudeSession = provider === 'claude' && !opts.resumeSessionId
+    let tagged = false
     await adapter.start(opts, {
       onEvent: (event) => {
-        if (event.kind === 'sdk_session') record.sdkSessionId = event.sdkSessionId
+        if (event.kind === 'sdk_session') {
+          record.sdkSessionId = event.sdkSessionId
+          if (isFreshClaudeSession && !tagged) {
+            tagged = true
+            void this.markSessionAsTesseract(event.sdkSessionId, record.cwd)
+          }
+        }
+        if (event.kind === 'status') record.status = event.status
         this.emit({ localId, event })
-      }
+      },
+      onToolUse: (toolName, input) => this.recordToolUse(record, toolName, input)
     })
+  }
+
+  /**
+   * Stamp a Tesseract-origin tag onto a freshly created SDK session so the
+   * import picker can filter it out. Best-effort: tagging only affects the
+   * import list, so a failure (e.g. the JSONL isn't on disk yet) is swallowed
+   * rather than surfaced — the thread simply stays visible in the import list.
+   */
+  private async markSessionAsTesseract(sessionId: string, cwd: string): Promise<void> {
+    try {
+      const sdk = await loadSdk()
+      await sdk.tagSession(sessionId, TESSERACT_TAG, { dir: cwd })
+    } catch {
+      // Non-fatal — the tag is a nicety for the import picker, not correctness.
+    }
+  }
+
+  /**
+   * Snapshot a file-editing tool's target before it runs, so the diff sidebar's
+   * "session" mode can diff the pre-session content against the current file.
+   * Fires from canUseTool (pre-execution), so we read the ORIGINAL content —
+   * synchronously, to guarantee it lands before the edit is applied. Only the
+   * FIRST touch per file is recorded; a missing file is stored as null (created
+   * this session).
+   */
+  private recordToolUse(
+    record: SessionRecord,
+    toolName: string,
+    input: Record<string, unknown>
+  ): void {
+    if (!EDIT_TOOLS.has(toolName)) return
+    const raw = input.file_path ?? input.notebook_path
+    if (typeof raw !== 'string' || !raw) return
+    const abs = isAbsolute(raw) ? raw : resolve(record.cwd, raw)
+    if (record.touchedFiles.has(abs)) return
+    try {
+      record.touchedFiles.set(abs, readFileSync(abs, 'utf8'))
+    } catch {
+      record.touchedFiles.set(abs, null) // new file (or unreadable) — created this session
+    }
+  }
+
+  /** Compile the git diff for a session in the requested mode (never throws). */
+  async getGitDiff(localId: string, mode: GitDiffMode): Promise<GitDiffResult> {
+    const record = this.sessions.get(localId)
+    if (!record) return { files: [], available: false, reason: 'Session is not active.' }
+    return computeGitDiff({ cwd: record.cwd, mode, touchedFiles: record.touchedFiles })
   }
 
   async start(args: StartSessionArgs): Promise<{ localId: string }> {
@@ -165,6 +295,18 @@ export class SessionManager {
     await Promise.all([...this.sessions.keys()].map((id) => this.close(id)))
   }
 
+  /**
+   * Whether any live session is mid-turn (streaming, connecting, or blocked on a
+   * permission prompt). Used by the main process to decide whether closing the
+   * window / quitting should ask the user to confirm first.
+   */
+  hasBusySessions(): boolean {
+    for (const record of this.sessions.values()) {
+      if (record.status && BUSY_STATUSES.has(record.status)) return true
+    }
+    return false
+  }
+
   async listSessions(cwd: string, provider: BackendProvider = 'claude'): Promise<SessionSummary[]> {
     if (provider === 'codex') return listCodexSessions(cwd)
     const sdk = await loadSdk()
@@ -176,6 +318,35 @@ export class SessionManager {
       firstPrompt: s.firstPrompt,
       provider: 'claude'
     }))
+  }
+
+  /**
+   * Every Claude Code session across ALL project folders, newest first — powers
+   * the "Import from Claude Code" browser so a thread started in the terminal
+   * (or any repo not yet opened in Tesseract) can be picked up and continued.
+   *
+   * `listSessions()` with no `dir` returns sessions across all projects; each
+   * carries its own `cwd`, which is exactly what resume needs. We drop sessions
+   * with no cwd (subagent transcripts and the like — not resumable) and those
+   * living under a temp dir (Tesseract's own throwaway title/summary queries).
+   * Codex sessions are stored separately and aren't part of this SDK listing.
+   */
+  async listAllSessions(): Promise<ImportableSession[]> {
+    const sdk = await loadSdk()
+    const sessions = await sdk.listSessions({ limit: 500 })
+    return sessions
+      // Only surface threads created OUTSIDE Tesseract (by the `claude` CLI):
+      // drop throwaway temp-dir sessions and any thread Tesseract itself tagged.
+      .filter((s) => s.cwd && !isUnderTmp(s.cwd) && s.tag !== TESSERACT_TAG)
+      .map((s) => ({
+        sessionId: s.sessionId,
+        cwd: s.cwd as string,
+        title: s.customTitle || s.summary || s.firstPrompt || s.sessionId,
+        firstPrompt: s.firstPrompt,
+        gitBranch: s.gitBranch,
+        lastModified: s.lastModified
+      }))
+      .sort((a, b) => b.lastModified - a.lastModified)
   }
 
   /**
@@ -214,8 +385,8 @@ export class SessionManager {
     // back to the generated title if the tab never got a real one.
     const title = args.title.trim() || generated.title
     const description = generated.description
-    // Tag the cache entry with the conversation's current mtime so a later
-    // getSessionSummaries() considers it fresh (exact-match) and skips work.
+    // Record the conversation's current mtime alongside the summary (metadata
+    // only — cache reads are no longer gated on it; see SummaryCache header).
     const sessions = await this.listSessions(args.cwd, provider)
     const match = sessions.find((s) => s.sessionId === args.sessionId)
     const lastModified = match?.lastModified ?? Date.now()
@@ -239,10 +410,12 @@ export class SessionManager {
   /**
    * Recent conversations as cards for the new-message screen. Returns
    * immediately with cached AI summaries where available and snippet fallbacks
-   * elsewhere. Cards missing their AI summary come back with `pending: true`;
-   * the renderer requests generation lazily (only for cards it actually shows)
-   * via {@link generateSessionSummary} rather than this method eagerly
-   * spending model calls on every recent conversation up front.
+   * elsewhere. Cards missing their AI summary come back with `pending: true`,
+   * but generation for them is also kicked off eagerly in the background here
+   * (see {@link warmSummaries}) so they fill in on their own — the renderer's
+   * lazy per-card request via {@link generateSessionSummary} is now just a
+   * fallback. Since summaries are cached persistently, this precompute is a
+   * one-time cost per new/changed conversation.
    */
   async getSessionSummaries(
     cwd: string,
@@ -251,7 +424,7 @@ export class SessionManager {
     const summaries = (await this.listSessions(cwd, provider)).slice(0, MAX_CARDS)
     const cards: SessionCard[] = []
     for (const s of summaries) {
-      const cached = await this.summaryCache.getFresh(s.sessionId, s.lastModified)
+      const cached = await this.summaryCache.get(s.sessionId)
       cards.push({
         sessionId: s.sessionId,
         title: cached ? cached.title : snippet(s),
@@ -262,7 +435,34 @@ export class SessionManager {
         pending: !cached
       })
     }
+    // Precompute the missing summaries in the background so cards arrive fully
+    // formed instead of generating one-by-one as they scroll into view. Fire-
+    // and-forget: each result is broadcast via emitSummary and patched in place.
+    const pending = cards.filter((c) => c.pending).map((c) => c.sessionId)
+    if (pending.length > 0) void this.warmSummaries(cwd, provider, pending)
     return cards
+  }
+
+  /**
+   * Precompute AI summaries for the given recent conversations, in the
+   * background. Best-effort and sequential (one model call at a time) to avoid a
+   * burst of concurrent generations; each result is persisted to the cache and
+   * broadcast via emitSummary so any open new-session screen patches it in.
+   * De-duped against in-flight and already-cached work by
+   * {@link generateSessionSummary}.
+   */
+  private async warmSummaries(
+    cwd: string,
+    provider: BackendProvider,
+    sessionIds: string[]
+  ): Promise<void> {
+    for (const sessionId of sessionIds) {
+      try {
+        await this.generateSessionSummary(cwd, provider, sessionId)
+      } catch {
+        // Best-effort precompute — a failure just falls back to lazy generation.
+      }
+    }
   }
 
   /**
@@ -282,8 +482,8 @@ export class SessionManager {
     const s = summaries.find((it) => it.sessionId === sessionId)
     if (!s) return null
 
-    // Serve a fresh cache hit without spending a model call.
-    const cached = await this.summaryCache.getFresh(s.sessionId, s.lastModified)
+    // Serve a cache hit without spending a model call.
+    const cached = await this.summaryCache.get(s.sessionId)
     if (cached) {
       return {
         sessionId: s.sessionId,

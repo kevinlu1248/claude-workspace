@@ -158,6 +158,11 @@ export class AgentSdkAdapter implements BackendAdapter {
     const sdk = await loadSdk()
 
     const canUseTool: CanUseTool = (toolName, input, { signal }) => {
+      // Notify the manager a tool is about to run (before it executes), so it can
+      // snapshot a file's pre-edit content for the diff sidebar's session mode.
+      // AskUserQuestion isn't a real tool action, so skip it.
+      if (toolName !== ASK_USER_QUESTION)
+        this.cb?.onToolUse?.(toolName, input as Record<string, unknown>)
       // AskUserQuestion is a deliberate ask FOR the user — surface it as an
       // interactive picker even under yolo (yolo auto-approves tool *actions*,
       // not the user's own decisions). The chosen answer is fed back as the

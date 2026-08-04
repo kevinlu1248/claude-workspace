@@ -28,6 +28,12 @@ export const IPC = {
   permissionAnswer: 'permission:answer',
   questionAnswer: 'question:answer',
   sessionList: 'session:list',
+  /**
+   * List every Claude Code session across ALL project folders (not scoped to
+   * one cwd) — powers "Import from Claude Code", so a thread started in the
+   * terminal can be continued without first opening its exact repo.
+   */
+  sessionListAll: 'session:list-all',
   /** List recent conversations enriched with AI title + description (cards). */
   sessionSummaries: 'session:summaries',
   /** Lazily generate (or serve cached) one recent conversation's AI summary. */
@@ -50,6 +56,10 @@ export const IPC = {
   appRestart: 'app:restart',
   /** main → renderer: ⌘W pressed — close the focused pane/tab, not the window. */
   menuClosePane: 'menu:close-pane',
+  /** Compile the git diffs for a session (session / last-commit / main modes). */
+  gitDiff: 'git:diff',
+  /** Read the Claude Code lifecycle hooks configured across settings sources. */
+  hooksGet: 'hooks:get',
   /** main → renderer push channel */
   sessionEvent: 'session:event'
 } as const
@@ -253,6 +263,25 @@ export interface SessionSummary {
 }
 
 /**
+ * A Claude Code session discovered across ALL project folders, offered in the
+ * "Import from Claude Code" browser. Unlike {@link SessionSummary} (scoped to
+ * one cwd), this always carries its own `cwd` so the thread can be resumed in
+ * the folder it was created in — even one the user hasn't opened in Tesseract.
+ */
+export interface ImportableSession {
+  sessionId: string
+  /** The working directory the session was created in — used to resume it. */
+  cwd: string
+  /** Display label: custom title, rolling summary, first prompt, or the id. */
+  title: string
+  /** First user message, shown as a secondary line when it differs from title. */
+  firstPrompt?: string
+  /** Git branch at the end of the session, if the SDK recorded one. */
+  gitBranch?: string
+  lastModified: number
+}
+
+/**
  * A recent conversation rendered as a "pick up where you left off" card on the
  * new-message screen. The title/description are AI-generated in the background;
  * until that completes, `description` is null, `pending` is true, and `title`
@@ -290,12 +319,87 @@ export interface SummarizeSessionArgs {
   latestState: string
 }
 
+/* ────────────────────────────── Git diffs ───────────────────────────── */
+
+/**
+ * Which set of changes the diff sidebar compiles:
+ * - `session`     — files this session's tool calls (Edit/Write/…) touched,
+ *                   each diffed against its content when first touched.
+ * - `lastCommit`  — everything uncommitted in the working tree (`git diff HEAD`
+ *                   plus untracked files).
+ * - `main`        — full branch delta vs the merge-base with the main branch
+ *                   (committed branch work + uncommitted changes).
+ */
+export type GitDiffMode = 'session' | 'lastCommit' | 'main'
+
+/** A single changed file, carrying enough to render a red/green line diff. */
+export interface GitDiffFile {
+  /** Repo-relative path (falls back to absolute if outside a git repo). */
+  path: string
+  status: 'added' | 'modified' | 'deleted'
+  /** Content before the change ('' for an added file). */
+  oldText: string
+  /** Content after the change ('' for a deleted file). */
+  newText: string
+  /** True when the file looks binary — the renderer skips the text diff. */
+  binary?: boolean
+}
+
+export interface GitDiffResult {
+  files: GitDiffFile[]
+  /** False when the diff couldn't be computed (see `reason`). */
+  available: boolean
+  /** Human-readable explanation when `available` is false. */
+  reason?: string
+  /** The resolved main branch name, for the `main` mode (e.g. "origin/main"). */
+  mainBranch?: string
+}
+
+export interface GitDiffArgs {
+  localId: string
+  mode: GitDiffMode
+}
+
 /** A background-completed card, pushed to the renderer to patch its list. */
 export interface SessionCardUpdate {
   /** The repo the card belongs to — the renderer ignores updates for other cwds. */
   cwd: string
   provider: BackendProvider
   card: SessionCard
+}
+
+/* ──────────────────────────────── Hooks ─────────────────────────────── */
+
+/**
+ * Which settings file a hook was declared in. Matches Claude Code's setting
+ * sources: `user` (`~/.claude/settings.json`), `project` (`.claude/settings.json`),
+ * `local` (`.claude/settings.local.json`).
+ */
+export type HookSource = 'user' | 'project' | 'local'
+
+/** One configured lifecycle hook, flattened from the settings `hooks` block. */
+export interface HookEntry {
+  source: HookSource
+  /** Absolute path of the settings file this hook came from. */
+  file: string
+  /** Lifecycle event, e.g. 'PreToolUse', 'PostToolUse', 'Stop', 'SessionStart'. */
+  event: string
+  /** Tool matcher glob (e.g. '*'), for events that support one; absent otherwise. */
+  matcher?: string
+  /** Hook kind — currently always 'command'. */
+  type: string
+  /** The shell command the harness runs when the hook fires. */
+  command: string
+  /** Optional per-hook timeout in seconds, if declared. */
+  timeout?: number
+}
+
+/** The result of scanning every settings source for lifecycle hooks. */
+export interface HooksInfo {
+  /** Every hook found, in source precedence order (user → project → local). */
+  entries: HookEntry[]
+  /** Each source file that was checked and whether it exists on disk. */
+  sources: { source: HookSource; file: string; present: boolean }[]
 }
 
 /* ─────────────────── The surface exposed on window.api ───────────────── */
@@ -321,6 +425,12 @@ export interface WorkspaceApi {
   answerPermission(args: AnswerPermissionArgs): Promise<void>
   answerQuestion(args: AnswerQuestionArgs): Promise<void>
   listSessions(cwd: string, provider?: BackendProvider): Promise<SessionSummary[]>
+  /**
+   * Every Claude Code session across all project folders, newest first, for the
+   * "Import from Claude Code" browser. Throwaway internal sessions (title/summary
+   * generation, which run in a temp dir) are excluded.
+   */
+  listAllSessions(): Promise<ImportableSession[]>
   /**
    * Recent conversations as cards (title + AI description) for the new-message
    * screen. Returns immediately with cached/fallback values; any card whose
@@ -371,6 +481,14 @@ export interface WorkspaceApi {
   showNotification(args: NotifyArgs): void
   /** Subscribe to notification clicks; the arg is the localId of the tab to open. */
   onNotificationClicked(cb: (localId: string) => void): () => void
+  /** Compile the git diffs for a session in the requested mode. */
+  getGitDiff(args: GitDiffArgs): Promise<GitDiffResult>
+  /**
+   * Read the Claude Code lifecycle hooks configured across settings sources.
+   * Pass the active workspace `cwd` so project/local settings resolve; omit it
+   * to read only the global user settings.
+   */
+  getHooks(cwd?: string): Promise<HooksInfo>
   /** Restart the entire app (main + renderer): closes all sessions, then relaunches. */
   restartApp(): Promise<void>
   /** Subscribe to ⌘W presses (forwarded from main); returns an unsubscribe fn. */

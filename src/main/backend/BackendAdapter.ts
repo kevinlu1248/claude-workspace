@@ -30,6 +30,13 @@ export interface BackendStartOptions {
 export interface BackendCallbacks {
   /** Every normalized event the adapter produces flows through here. */
   onEvent(event: SessionOutboundEvent): void
+  /**
+   * A tool is about to run (fired BEFORE execution, from the permission gate) —
+   * carries the tool name and its full input. Lets SessionManager snapshot a
+   * file's pre-edit content for the diff sidebar's "session" mode. Optional:
+   * adapters without a pre-execution hook (e.g. Codex) simply never call it.
+   */
+  onToolUse?(toolName: string, input: Record<string, unknown>): void
 }
 
 export interface BackendAdapter {

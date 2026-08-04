@@ -5,6 +5,7 @@ import {
   type AnswerQuestionArgs,
   type BackendProvider,
   type CreateWorktreeArgs,
+  type GitDiffArgs,
   type NotifyArgs,
   type ReviveSessionArgs,
   type RewindArgs,
@@ -32,6 +33,7 @@ const api: WorkspaceApi = {
     ipcRenderer.invoke(IPC.questionAnswer, args),
   listSessions: (cwd: string, provider?: BackendProvider) =>
     ipcRenderer.invoke(IPC.sessionList, cwd, provider),
+  listAllSessions: () => ipcRenderer.invoke(IPC.sessionListAll),
   getSessionSummaries: (cwd: string, provider?: BackendProvider) =>
     ipcRenderer.invoke(IPC.sessionSummaries, cwd, provider),
   generateSessionSummary: (sessionId: string, cwd: string, provider?: BackendProvider) =>
@@ -43,6 +45,8 @@ const api: WorkspaceApi = {
   summarizeSession: (args: SummarizeSessionArgs) =>
     ipcRenderer.invoke(IPC.sessionSummarize, args),
   getRecentScreenshot: () => ipcRenderer.invoke(IPC.screenshotRecent),
+  getGitDiff: (args: GitDiffArgs) => ipcRenderer.invoke(IPC.gitDiff, args),
+  getHooks: (cwd?: string) => ipcRenderer.invoke(IPC.hooksGet, cwd),
   focusWindow: () => ipcRenderer.invoke(IPC.windowFocus),
   showNotification: (args: NotifyArgs) => ipcRenderer.send(IPC.notifyShow, args),
   onNotificationClicked: (cb: (localId: string) => void) => {

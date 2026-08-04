@@ -7,6 +7,7 @@ import {
   type AnswerQuestionArgs,
   type BackendProvider,
   type CreateWorktreeArgs,
+  type GitDiffArgs,
   type NotifyArgs,
   type ReviveSessionArgs,
   type RewindArgs,
@@ -17,6 +18,7 @@ import {
   type SummarizeSessionArgs
 } from '../shared/ipc'
 import { detectAuth } from './auth'
+import { readHooks } from './hooks'
 import { findRecentScreenshot } from './screenshots'
 import { SessionManager } from './sessions/SessionManager'
 import { createWorktree } from './sessions/worktree'
@@ -76,6 +78,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null): SessionManag
   ipcMain.handle(IPC.sessionList, (_e, cwd: string, provider?: BackendProvider) =>
     manager.listSessions(cwd, provider)
   )
+  ipcMain.handle(IPC.sessionListAll, () => manager.listAllSessions())
   ipcMain.handle(IPC.sessionSummaries, (_e, cwd: string, provider?: BackendProvider) =>
     manager.getSessionSummaries(cwd, provider)
   )
@@ -97,6 +100,10 @@ export function registerIpc(getWindow: () => BrowserWindow | null): SessionManag
   )
 
   ipcMain.handle(IPC.screenshotRecent, () => findRecentScreenshot())
+
+  ipcMain.handle(IPC.gitDiff, (_e, args: GitDiffArgs) => manager.getGitDiff(args.localId, args.mode))
+
+  ipcMain.handle(IPC.hooksGet, (_e, cwd?: string) => readHooks(cwd))
 
   const focus = (): void => {
     const win = getWindow()
@@ -138,30 +145,35 @@ export function registerIpc(getWindow: () => BrowserWindow | null): SessionManag
     n.show()
   })
 
-  // Restart into the latest code — a true rebuild + relaunch.
+  // Restart into the latest code — a true rebuild + relaunch, not just a reload
+  // of whatever is already bundled.
   //
-  // In dev (`electron-vite dev`), the Vite dev server and the main/preload
-  // build live in the PARENT electron-vite process. A bare `app.relaunch()`
-  // would kill that parent (dev server dies, `out/main` goes stale) and come
-  // back blank. So instead we spawn a FRESH `npm run dev` — which rebuilds
-  // main/preload and serves the latest renderer — detached so it outlives this
-  // process, then quit. The short sleep lets the old dev server release the
-  // pinned port (strictPort 5273) before the new one binds.
+  // When we're running from source — dev (`electron-vite dev`) or preview
+  // (`electron-vite preview`) — the Vite dev server and the main/preload build
+  // live in the PARENT electron-vite process. A bare `app.relaunch()` would
+  // relaunch this electron binary against the SAME already-built `out/`, so
+  // source changes never appear (and in dev it'd kill the parent and come back
+  // blank). So instead we spawn a detached `scripts/restart.sh` that outlives
+  // this process and RECOMPILES: in dev it waits for the old dev server to free
+  // the pinned port (5273) then runs `npm run dev`; in preview it runs
+  // `npm run build && npm run start`. Then we quit.
   //
-  // In a packaged build there is no dev server: relaunch the whole app so both
-  // main and renderer load the new code on disk.
+  // Only a genuinely packaged build (no source tree to rebuild) falls back to
+  // `app.relaunch()`, which reloads the installed code on disk.
   //
-  // Either way `app.quit()` fires `before-quit`, tearing down every live
-  // session's subprocess so the new instance starts clean (stragglers are
-  // reaped on boot by sweepOrphanAgents).
+  // Every path calls `app.quit()`, which fires `before-quit` and tears down
+  // every live session's subprocess so the new instance starts clean
+  // (stragglers are reaped on boot by sweepOrphanAgents).
   ipcMain.handle(IPC.appRestart, () => {
-    if (process.env['ELECTRON_RENDERER_URL']) {
+    const dev = Boolean(process.env['ELECTRON_RENDERER_URL'])
+    if (dev || !app.isPackaged) {
       const projectRoot = join(__dirname, '..', '..') // out/main -> project root
-      spawn('sh', ['-c', 'sleep 2 && npm run dev'], {
+      const script = join(projectRoot, 'scripts', 'restart.sh')
+      spawn('sh', [script, projectRoot, dev ? 'dev' : 'prod'], {
         cwd: projectRoot,
         detached: true,
         stdio: 'ignore',
-        env: process.env
+        env: { ...process.env }
       }).unref()
       app.quit()
       return
